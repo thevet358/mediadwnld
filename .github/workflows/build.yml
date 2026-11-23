@@ -56,6 +56,16 @@ jobs:
           & "$bin/ffmpeg.exe" -version | Select-Object -First 1
           & "$bin/deno.exe" --version
 
+      - name: Проверка, что программа запускается
+        shell: pwsh
+        run: |
+          $p = Start-Process "dist/MediaDownloader/MediaDownloader.exe" -PassThru
+          Start-Sleep -Seconds 15
+          if ($p.HasExited) { throw "Программа закрылась сразу после запуска, код $($p.ExitCode)" }
+          Write-Host "Программа запустилась и работает"
+          Stop-Process -Id $p.Id -Force
+          Remove-Item -Recurse -Force "dist/MediaDownloader/data" -ErrorAction SilentlyContinue
+
       - name: Упаковка в zip
         shell: pwsh
         run: Compress-Archive -Path dist/MediaDownloader -DestinationPath MediaDownloader-win64.zip

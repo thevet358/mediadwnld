@@ -756,6 +756,11 @@ class MainWindow(QMainWindow):
             if not job.opts.is_playlist or not job.opts.playlist:
                 name = Path(line.split(":", 1)[1].strip()).stem
                 self._set_title(job, re.sub(r"\.f\d+$", "", name))
+        if line.startswith("[download] ") and line.endswith("has already been downloaded"):
+            if not job.opts.playlist:
+                path = line[len("[download] "):-len(" has already been downloaded")]
+                self._set_title(job, Path(path).stem)
+            self._set_status(job, "Файл уже есть в папке")
         if "has already been recorded in the archive" in line:
             self._set_status(job, "Уже скачано раньше, пропускаю")
         if line.startswith("ERROR"):
