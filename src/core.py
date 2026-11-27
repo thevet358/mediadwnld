@@ -94,6 +94,10 @@ class JobOptions:
     skip_downloaded: bool = True
     embed: bool = True
     sponsorblock: bool = False
+    clip: bool = False                   # скачать только фрагмент
+    clip_start: Optional[float] = None   # секунды, None = с начала
+    clip_end: Optional[float] = None     # секунды, None = до конца
+    clip_precise: bool = False           # точная обрезка (перекодирование)
     cookies_mode: str = "none"
     cookies_file: str = ""
     output_dir: str = ""
@@ -173,9 +177,37 @@ def audio_format_selector(opts: JobOptions) -> str:
 
 
 def output_template(opts: JobOptions) -> str:
+    # у фрагмента в имени файла будет время: "Название [id] 00-10-00 - 00-25-30.mp3"
+    clip = " %(section_start>%H-%M-%S|00-00-00)s - %(section_end>%H-%M-%S|конец)s" if opts.clip else ""
     if opts.playlist and opts.is_playlist:
-        return "%(playlist_title|Плейлист).80B/%(playlist_index)03d - %(title).120B [%(id)s].%(ext)s"
-    return "%(title).150B [%(id)s].%(ext)s"
+        return ("%(playlist_title|Плейлист).80B/%(playlist_index)03d - %(title).120B [%(id)s]"
+                + clip + ".%(ext)s")
+    return "%(title).150B [%(id)s]" + clip + ".%(ext)s"
+
+
+def parse_time(text: str) -> Optional[float]:
+    """'90', '1:30', '1:02:03', '1:30.5' -> секунды. Пусто -> None. Ошибка -> ValueError."""
+    t = (text or "").strip().replace(",", ".")
+    if not t:
+        return None
+    parts = t.split(":")
+    if len(parts) > 3 or any(p.strip() == "" for p in parts):
+        raise ValueError(text)
+    nums = [float(p) for p in parts]          # бросит ValueError на буквах
+    if any(n < 0 for n in nums) or any(n >= 60 for n in nums[1:]):
+        raise ValueError(text)
+    sec = 0.0
+    for n in nums:
+        sec = sec * 60 + n
+    return sec
+
+
+def section_arg(opts: JobOptions) -> str:
+    def num(x: float) -> str:
+        return f"{x:g}"
+    start = num(opts.clip_start) if opts.clip_start else "0"
+    end = num(opts.clip_end) if opts.clip_end is not None else "inf"
+    return f"*{start}-{end}"
 
 
 def download_args(paths: Paths, opts: JobOptions, archive_dir: str) -> list[str]:
@@ -214,11 +246,24 @@ def download_args(paths: Paths, opts: JobOptions, archive_dir: str) -> list[str]
             args += ["--embed-thumbnail", "--convert-thumbnails", "jpg"]
     if opts.sponsorblock:
         args += ["--sponsorblock-remove", "sponsor,selfpromo,interaction"]
+    if opts.clip:
+        args += ["--download-sections", section_arg(opts)]
+        if opts.clip_precise:
+            args += ["--force-keyframes-at-cuts"]
     args += ["--", opts.url]
     return args
 
 
 def describe(opts: JobOptions) -> str:
+    text = _describe_format(opts)
+    if opts.clip:
+        a = human_time(opts.clip_start or 0)
+        b = human_time(opts.clip_end) if opts.clip_end is not None else "конец"
+        text += f", фрагмент {a}-{b}"
+    return text
+
+
+def _describe_format(opts: JobOptions) -> str:
     if opts.mode == "audio":
         name = dict(AUDIO_FORMATS)[opts.audio_format].split(" (")[0]
         if opts.audio_format in LOSSY_AUDIO:
@@ -270,6 +315,20 @@ _ITEM_RE = re.compile(r"Downloading (?:item|video) (\d+) of (\d+)")
 def parse_item(line: str) -> Optional[tuple[int, int]]:
     m = _ITEM_RE.search(line)
     return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+_FFMPEG_TIME_RE = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+
+def parse_ffmpeg_time(line: str) -> Optional[float]:
+    """Строка прогресса ffmpeg ('frame=... time=00:01:05.20 ...') -> секунды."""
+    if not (line.startswith("frame=") or line.startswith("size=")):
+        return None
+    m = _FFMPEG_TIME_RE.search(line)
+    if not m:
+        return None
+    h, mnt, sec = m.groups()
+    return int(h) * 3600 + int(mnt) * 60 + float(sec)
 
 
 def parse_stage(line: str) -> Optional[str]:

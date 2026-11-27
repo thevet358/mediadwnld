@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 import components
 from core import (
+    parse_time, parse_ffmpeg_time,
     AUDIO_FORMATS, BITRATES, CONTAINERS, COOKIE_MODES, LOSSY_AUDIO, STANDARD_HEIGHTS,
     VIDEO_CODECS, Analysis, JobOptions, analyze_args, audio_size_estimate, describe,
     download_args, human_size, human_time, parse_analysis, parse_item, parse_progress,
@@ -29,7 +30,7 @@ from core import (
 
 APP_NAME = "Media Downloader"
 SETTINGS_KEYS = ["mode", "height", "vcodec", "container", "audio_format", "audio_bitrate",
-                 "playlist", "skip_downloaded", "embed", "sponsorblock", "cookies_mode",
+                 "playlist", "skip_downloaded", "embed", "sponsorblock", "clip_precise", "cookies_mode",
                  "cookies_file", "output_dir"]
 
 
@@ -145,6 +146,7 @@ class Job:
     item: str = ""
     part: int = 0
     stop_requested: bool = False
+    clip_len: Optional[float] = None    # длина фрагмента в секундах, если известна
     bar: Optional[QProgressBar] = field(default=None, repr=False)
 
 
@@ -266,6 +268,36 @@ class MainWindow(QMainWindow):
         ol.addWidget(self.ch_embed, 1, 0)
         ol.addWidget(self.ch_sponsor, 1, 1)
 
+        # Фрагмент по времени
+        self.ch_clip = QCheckBox("Только фрагмент:")
+        self.ch_clip.setToolTip("Скачать не всё видео, а кусок с одного времени до другого")
+        self.ch_clip.toggled.connect(self._clip_changed)
+        self.ed_clip_start = QLineEdit()
+        self.ed_clip_start.setPlaceholderText("начало")
+        self.ed_clip_end = QLineEdit()
+        self.ed_clip_end.setPlaceholderText("конец")
+        for ed in (self.ed_clip_start, self.ed_clip_end):
+            ed.setMaximumWidth(90)
+            ed.setToolTip("Формат: 90 (секунды), 1:30 (минуты:секунды) или 1:02:03 (часы:минуты:секунды). "
+                          "Пустое поле: с самого начала / до самого конца.")
+            ed.textChanged.connect(self._clip_changed)
+        self.ch_precise = QCheckBox("Точная обрезка")
+        self.ch_precise.setToolTip(
+            "Без галочки: быстро, но начало может сдвинуться на несколько секунд "
+            "к ближайшему ключевому кадру.\nС галочкой: точно до секунды, но видео "
+            "перекодируется, это заметно дольше.")
+        self.lb_clip = QLabel()
+        self.lb_clip.setStyleSheet("color: gray;")
+        clip_row = QHBoxLayout()
+        clip_row.addWidget(self.ch_clip)
+        clip_row.addWidget(QLabel("с"))
+        clip_row.addWidget(self.ed_clip_start)
+        clip_row.addWidget(QLabel("до"))
+        clip_row.addWidget(self.ed_clip_end)
+        clip_row.addWidget(self.ch_precise)
+        clip_row.addWidget(self.lb_clip, 1)
+        ol.addLayout(clip_row, 2, 0, 1, 2)
+
         self.cb_cookies = QComboBox()
         for key, title in COOKIE_MODES:
             self.cb_cookies.addItem(title, key)
@@ -281,7 +313,7 @@ class MainWindow(QMainWindow):
         crow.addWidget(self.cb_cookies)
         crow.addWidget(self.ed_cookies, 1)
         crow.addWidget(self.btn_cookies)
-        ol.addLayout(crow, 2, 0, 1, 2)
+        ol.addLayout(crow, 3, 0, 1, 2)
 
         self.ed_out = QLineEdit()
         btn_out = QPushButton("Выбрать...")
@@ -293,7 +325,7 @@ class MainWindow(QMainWindow):
         orow.addWidget(self.ed_out, 1)
         orow.addWidget(btn_out)
         orow.addWidget(btn_open)
-        ol.addLayout(orow, 3, 0, 1, 2)
+        ol.addLayout(orow, 4, 0, 1, 2)
         main.addWidget(opt_box)
 
         # Кнопки
@@ -380,6 +412,8 @@ class MainWindow(QMainWindow):
         self.ch_skip.setChecked(bool(s["skip_downloaded"]))
         self.ch_embed.setChecked(bool(s["embed"]))
         self.ch_sponsor.setChecked(bool(s["sponsorblock"]))
+        self.ch_precise.setChecked(bool(s["clip_precise"]))
+        self._clip_changed()
         self.ed_cookies.setText(s["cookies_file"])
         self.ed_out.setText(s["output_dir"])
         self._wanted_height = s["height"]
@@ -417,7 +451,56 @@ class MainWindow(QMainWindow):
             cookies_file=self.ed_cookies.text().strip(),
             output_dir=self.ed_out.text().strip(),
             title=title,
+            clip=self.ch_clip.isChecked(),
+            clip_start=self._safe_time(self.ed_clip_start),
+            clip_end=self._safe_time(self.ed_clip_end),
+            clip_precise=self.ch_precise.isChecked(),
         )
+
+    @staticmethod
+    def _safe_time(ed: QLineEdit):
+        try:
+            return parse_time(ed.text())
+        except ValueError:
+            return None
+
+    def _clip_check(self) -> str:
+        """Пустая строка, если фрагмент задан правильно, иначе текст ошибки."""
+        if not self.ch_clip.isChecked():
+            return ""
+        try:
+            start = parse_time(self.ed_clip_start.text())
+            end = parse_time(self.ed_clip_end.text())
+        except ValueError:
+            return "Время пиши так: 90, 1:30 или 1:02:03"
+        if start is None and end is None:
+            return "Укажи начало и/или конец фрагмента"
+        if end is not None and end <= (start or 0):
+            return "Конец должен быть позже начала"
+        dur = self.analysis.duration if self.analysis else None
+        if dur and start is not None and start >= dur:
+            return f"Начало дальше конца видео ({human_time(dur)})"
+        return ""
+
+    def _clip_changed(self):
+        on = self.ch_clip.isChecked()
+        for w in (self.ed_clip_start, self.ed_clip_end, self.ch_precise):
+            w.setEnabled(on)
+        if not on:
+            self.lb_clip.setText("")
+            return
+        err = self._clip_check()
+        if err:
+            self.lb_clip.setStyleSheet("color: #c0392b;")
+            self.lb_clip.setText(err)
+            return
+        start = self._safe_time(self.ed_clip_start) or 0
+        end = self._safe_time(self.ed_clip_end)
+        if end is None and self.analysis and self.analysis.duration:
+            end = self.analysis.duration
+        self.lb_clip.setStyleSheet("color: gray;")
+        self.lb_clip.setText(f"Длина фрагмента: {human_time(end - start)}" if end is not None
+                             else "До конца видео")
 
     # ------------------------------------------------------------ реакции UI
 
@@ -536,6 +619,7 @@ class MainWindow(QMainWindow):
         self.ahint.setText("\n".join(lines))
 
     def _show_info(self, extra: str = ""):
+        self._clip_changed()
         a = self.analysis
         if not a:
             text = extra or "Нажми «Анализ», чтобы увидеть точное доступное качество (необязательно)."
@@ -638,16 +722,30 @@ class MainWindow(QMainWindow):
         if self.cb_cookies.currentData() == "file" and not os.path.isfile(self.ed_cookies.text().strip()):
             QMessageBox.information(self, APP_NAME, "Выбран вход через cookies.txt, но файл не найден.")
             return
+        clip_err = self._clip_check()
+        if clip_err:
+            QMessageBox.information(self, APP_NAME, f"Фрагмент: {clip_err}")
+            return
         if not self._paths():
             return
         for url in urls:
             self._add_job(self._options(url))
         self._save_settings()
         self.urls.clear()
+        # фрагмент относится к конкретной ссылке, поэтому после добавления сбрасываем его
+        self.ch_clip.setChecked(False)
+        self.ed_clip_start.clear()
+        self.ed_clip_end.clear()
         self._start_next()
 
     def _add_job(self, opts: JobOptions):
         job = Job(opts=opts)
+        if opts.clip:
+            end = opts.clip_end
+            if end is None and self.analysis and opts.url == self.analysis_url:
+                end = self.analysis.duration
+            if end is not None:
+                job.clip_len = end - (opts.clip_start or 0)
         row = self.table.rowCount()
         self.table.insertRow(row)
         self.table.setItem(row, 0, QTableWidgetItem(opts.title or opts.url))
@@ -691,6 +789,8 @@ class MainWindow(QMainWindow):
         job.state = "running"
         self._buf = ""
         self._set_status(job, "Запуск...")
+        if job.opts.clip:
+            job.bar.setRange(0, 0)   # «бегущая» полоса, пока не появится прогресс
         self.btn_stop.setEnabled(True)
         args = download_args(paths, job.opts, str(components.data_dir()))
         self._log(f"\n=== {job.opts.url}  ({describe(job.opts)})")
@@ -743,6 +843,17 @@ class MainWindow(QMainWindow):
                 bits.append(f"осталось {human_time(prog.eta)}")
             self._set_status(job, "  ·  ".join(bits) or "Загрузка...")
             return
+        if job.opts.clip:
+            t = parse_ffmpeg_time(line)
+            if t is not None:
+                if job.clip_len:
+                    pct = max(0.0, min(100.0, t * 100 / job.clip_len))
+                    job.bar.setRange(0, 100)
+                    job.bar.setValue(int(pct))
+                    self._set_status(job, f"Фрагмент: {pct:.0f}%  ·  {human_time(t)} из {human_time(job.clip_len)}")
+                else:
+                    self._set_status(job, f"Фрагмент: скачано {human_time(t)}")
+                return
         self._log(line)
         item = parse_item(line)
         if item:
